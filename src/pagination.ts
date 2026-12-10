@@ -78,3 +78,43 @@ export function paginationFooter(meta: PaginationMeta | null): string | null {
   const more = meta.hasMore ? ` · more available (offset ${meta.offset + meta.limit})` : "";
   return `Showing ${start}–${end} of ${meta.total}${more}`;
 }
+
+/**
+ * Commander collector for options that repeat or take a comma list:
+ * `--tag a --tag b` and `--tag a,b` both give ["a", "b"].
+ */
+export function collectValues(value: string, previous: string[] = []): string[] {
+  return previous.concat(
+    value
+      .split(",")
+      .map((v) => v.trim())
+      .filter(Boolean),
+  );
+}
+
+/** Add `--sort` and `--order` to a (sub)command. */
+export function addSortOptions(cmd: Command, keys: readonly string[], note: string): Command {
+  return cmd
+    .option("--sort <key>", `Sort by: ${keys.join(" | ")}. ${note}`)
+    .option("--order <dir>", "asc | desc (default: newest/highest first for dates and numbers, A-Z for text)");
+}
+
+/** Sort query params from `--sort` / `--order`, validated before any request goes out. */
+export function sortParams(
+  opts: { sort?: string; order?: string },
+  keys: readonly string[],
+  fail: (message: string) => never,
+): Record<string, string> {
+  const params: Record<string, string> = {};
+  if (opts.sort) {
+    const key = opts.sort.toLowerCase();
+    if (!keys.includes(key)) fail(`Invalid --sort "${opts.sort}". Use one of: ${keys.join(", ")}.`);
+    params.sort = key;
+  }
+  if (opts.order) {
+    const order = opts.order.toLowerCase();
+    if (order !== "asc" && order !== "desc") fail(`Invalid --order "${opts.order}". Use asc or desc.`);
+    params.order = order;
+  }
+  return params;
+}
