@@ -230,12 +230,25 @@ sendmaxx contacts search [filters] [--limit N --offset M]
 | `--county <county>` | County. |
 | `--company <company>` | Company name. |
 | `--title <title>` | Job title. |
-| `--tag <tag>` | Contact tag (e.g. `event:saastr_2026`). |
+| `--tag <tag>` | Contact tag (e.g. `event:saastr_2026`). Repeat or comma-separate for several: `--tag a --tag b` or `--tag a,b`. |
+| `--tag-match <any\|all>` | With several `--tag` values: `any` (default) matches contacts with at least one, `all` only those with every one. |
+| `--icp <slug>` | Only contacts matching an ICP (its `icp:<slug>` tag). Repeat or comma-separate for several (any of them). |
+| `--list <id-or-name>` | Only members of a list, by id or exact name. Repeat for several (any of them). Smart, tagged and ICP lists resolve to whoever matches now. |
 | `--min-confidence <0-10>` | Only contacts with `confidenceScore >= N`. |
 | `--include-archived` | Include archived contacts in results (default: active only). |
 | `--archived-only` | Only return archived contacts. |
-| `--save-as <name>` | Instead of returning results, save the current filter as a **smart list** with this name. |
+| `--save-as <name>` | Instead of returning results, save the current filter as a **smart list** with this name. Tags and ICPs are saved; `--list` can't be (a smart list can't hold list membership). |
+| `--sort <key>` | `added` (when the contact was created), `updated` (last edited), `name`, `company`, `stage`, `confidence`. Default: `added`, newest first. |
+| `--order <asc\|desc>` | Direction. Default: newest/highest first for dates and confidence, A-Z for text. |
 | `--limit <n>` / `--offset <n>` | Pagination. |
+
+Different filters combine with AND; several values of one filter combine with OR (except `--tag-match all`).
+Every contact carries `createdAt` (added) and `updatedAt` as unix milliseconds; `--pretty` shows them as dates.
+
+```bash
+sendmaxx contacts search --tag saastr --tag priority --tag-match all   # has both tags
+sendmaxx contacts search --icp founders --list "Hot Leads" --sort updated
+```
 
 #### `contacts get <id>`
 Fetch a contact with full interaction history.
