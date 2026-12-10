@@ -33,3 +33,9 @@ export function ok(message: string): void {
   // stderr so JSON stdout isn't polluted
   console.error(`✓ ${message}`);
 }
+
+/** A unix-ms timestamp as YYYY-MM-DD for tables; "—" when missing. */
+export function formatDate(ms: unknown): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
+  return new Date(ms).toISOString().slice(0, 10);
+}

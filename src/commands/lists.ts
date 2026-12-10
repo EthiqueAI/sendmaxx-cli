@@ -1,14 +1,18 @@
 import type { Command } from "commander";
 import { readFileSync } from "node:fs";
 import { api } from "../client.js";
-import { print, fail, ok, type Format } from "../output.js";
+import { print, fail, ok, formatDate, type Format } from "../output.js";
 import {
   addPaginationOptions,
+  addSortOptions,
   extractPaginated,
   paginationFooter,
   paginationParams,
+  sortParams,
   type PaginationOpts,
 } from "../pagination.js";
+
+const LIST_SORT_KEYS = ["added", "updated", "name", "members"] as const;
 
 export function registerLists(program: Command): void {
   const lists = program.command("lists").description("Manage contact lists");
@@ -17,10 +21,11 @@ export function registerLists(program: Command): void {
   listCmd
     .option("--include-archived", "Include archived lists (default: active only)")
     .option("--archived-only", "Only return archived lists");
+  addSortOptions(listCmd, LIST_SORT_KEYS, "added = when the list was created, updated = last changed. Default: added, newest first.");
   addPaginationOptions(listCmd);
-  listCmd.action(async (opts: PaginationOpts & { includeArchived?: boolean; archivedOnly?: boolean }) => {
+  listCmd.action(async (opts: PaginationOpts & { includeArchived?: boolean; archivedOnly?: boolean; sort?: string; order?: string }) => {
     const fmt: Format = program.opts().pretty ? "pretty" : "json";
-    const params = paginationParams(opts);
+    const params = { ...paginationParams(opts), ...sortParams(opts, LIST_SORT_KEYS, fail) };
     if (opts.includeArchived) params.include_archived = "1";
     if (opts.archivedOnly) params.archived_only = "1";
     const result = await api<unknown>("GET", "/api/lists", undefined, params);
@@ -30,13 +35,15 @@ export function registerLists(program: Command): void {
       print(result.data, fmt);
     } else {
       print(items, fmt, {
-        head: ["ID", "Name", "Type", "Members", "Source"],
+        head: ["ID", "Name", "Type", "Members", "Source", "Added", "Updated"],
         rows: (l: Record<string, unknown>) => [
           String(l.id ?? "").slice(0, 8),
           String(l.name ?? ""),
           String(l.type ?? "manual"),
           String(l.memberCount ?? 0),
           String(l.source ?? "—"),
+          formatDate(l.createdAt),
+          formatDate(l.updatedAt),
         ],
       });
       const footer = paginationFooter(meta);
