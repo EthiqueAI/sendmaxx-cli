@@ -2,14 +2,50 @@ import type { Command } from "commander";
 import { readFileSync } from "fs";
 import { extname } from "path";
 import { api } from "../client.js";
-import { print, fail, ok, type Format } from "../output.js";
+import { print, fail, ok, formatDate, type Format } from "../output.js";
 import {
   addPaginationOptions,
+  addSortOptions,
+  collectValues,
   extractPaginated,
   paginationFooter,
   paginationParams,
+  sortParams,
   type PaginationOpts,
 } from "../pagination.js";
+
+const CONTACT_SORT_KEYS = ["added", "updated", "name", "company", "stage", "confidence"] as const;
+
+/**
+ * The saved-list query for a set of filters. Mirrors the web's "Save as list"
+ * (turbosend/lib/contacts/smart-query.ts): a smart list can't hold list
+ * membership, or several tags (any of) next to several ICPs, so those fail
+ * loudly instead of saving a list that means something else.
+ */
+function smartQueryFor(opts: {
+  tag: string[];
+  tagMatch?: string;
+  icp: string[];
+  list: string[];
+}): { has_tag?: string; has_tags?: string[]; has_all_tags?: string[] } {
+  const q: { has_tag?: string; has_tags?: string[]; has_all_tags?: string[] } = {};
+  if (opts.list.length) {
+    fail("--list can't be saved with --save-as: a smart list can't hold list membership. Drop --list, or create a manual list instead.");
+  }
+  if (opts.tag.length === 1) q.has_tag = opts.tag[0];
+  else if (opts.tag.length > 1) {
+    if (opts.tagMatch === "all") q.has_all_tags = opts.tag;
+    else q.has_tags = opts.tag;
+  }
+  if (opts.icp.length === 1) q.has_all_tags = [...(q.has_all_tags ?? []), `icp:${opts.icp[0]}`];
+  else if (opts.icp.length > 1) {
+    if (q.has_tags) {
+      fail("--save-as can't combine several --tag values (any of) with several --icp values. Use one --icp, or add --tag-match all.");
+    }
+    q.has_tags = opts.icp.map((s) => `icp:${s}`);
+  }
+  return q;
+}
 
 // --- import helpers -------------------------------------------------------
 
@@ -171,14 +207,39 @@ export function registerContacts(program: Command): void {
     .option("--county <county>", "Filter by county")
     .option("--company <company>", "Filter by company")
     .option("--title <title>", "Filter by title")
-    .option("--tag <tag>", "Filter by contact tag")
+    .option(
+      "--tag <tag>",
+      "Filter by contact tag. Repeat or comma-separate for several: --tag a --tag b, or --tag a,b",
+      collectValues,
+      [],
+    )
+    .option("--tag-match <mode>", "With several --tag values: any (default, at least one) or all (every one)")
+    .option(
+      "--icp <slug>",
+      "Only contacts matching this ICP (its icp:<slug> tag). Repeat or comma-separate for several (any of them)",
+      collectValues,
+      [],
+    )
+    .option(
+      "--list <id-or-name>",
+      "Only members of this list, by id or exact name (see `sendmaxx lists list`). Repeat for several (any of them)",
+      collectValues,
+      [],
+    )
     .option("--min-confidence <score>", "Filter contacts with confidence >= score (0-10)")
     .option("--include-archived", "Include archived contacts in results (default: active only)")
     .option("--archived-only", "Only return archived contacts")
     .option("--save-as <name>", "Save the current filter as a smart list with this name");
+  addSortOptions(searchCmd, CONTACT_SORT_KEYS, "added = when the contact was created, updated = last edited. Default: added, newest first.");
   addPaginationOptions(searchCmd);
   searchCmd.action(async (opts) => {
       const fmt: Format = program.opts().pretty ? "pretty" : "json";
+
+      const tagMatch = opts.tagMatch ? String(opts.tagMatch).toLowerCase() : undefined;
+      if (tagMatch && tagMatch !== "any" && tagMatch !== "all") {
+        return fail(`Invalid --tag-match "${opts.tagMatch}". Use any or all.`);
+      }
+      const sort = sortParams(opts, CONTACT_SORT_KEYS, fail);
 
       // If --save-as, build the query JSON and create a smart list directly.
       if (opts.saveAs) {
@@ -189,7 +250,10 @@ export function registerContacts(program: Command): void {
         if (opts.county) query.county = [opts.county];
         if (opts.company) query.company = [opts.company];
         if (opts.title) query.title = [opts.title];
-        if (opts.tag) query.has_tag = opts.tag;
+        Object.assign(
+          query,
+          smartQueryFor({ tag: opts.tag, tagMatch, icp: opts.icp, list: opts.list }),
+        );
         if (opts.minConfidence != null) query.confidence_score_gte = Number(opts.minConfidence);
 
         const result = await api<unknown>("POST", "/api/lists", {
@@ -211,8 +275,12 @@ export function registerContacts(program: Command): void {
         company: opts.company ?? "",
         title: opts.title ?? "",
         ...paginationParams(opts as PaginationOpts),
+        ...sort,
       };
-      if (opts.tag) params.tag = opts.tag;
+      if (opts.tag.length) params.tag = opts.tag.join(",");
+      if (tagMatch === "all") params.tag_match = "all";
+      if (opts.icp.length) params.icp = opts.icp.join(",");
+      if (opts.list.length) params.list = opts.list.join(",");
       if (opts.minConfidence != null) params.min_confidence = String(opts.minConfidence);
       if (opts.includeArchived) params.include_archived = "1";
       if (opts.archivedOnly) params.archived_only = "1";
@@ -226,7 +294,7 @@ export function registerContacts(program: Command): void {
         print(result.data, fmt);
       } else {
         print(items, fmt, {
-          head: ["ID", "Email", "Name", "Company", "Stage", "Score"],
+          head: ["ID", "Email", "Name", "Company", "Stage", "Score", "Added", "Updated"],
           rows: (c: Record<string, unknown>) => [
             String(c.id ?? "").slice(0, 8),
             String(c.email ?? ""),
@@ -234,6 +302,8 @@ export function registerContacts(program: Command): void {
             String(c.company ?? "—"),
             String(c.stage ?? ""),
             c.confidenceScore != null ? String(c.confidenceScore) : "—",
+            formatDate(c.createdAt),
+            formatDate(c.updatedAt ?? c.createdAt),
           ],
         });
         const footer = paginationFooter(meta);
