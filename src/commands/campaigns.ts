@@ -2,14 +2,109 @@ import type { Command } from "commander";
 import { readFileSync } from "fs";
 import chalk from "chalk";
 import { api } from "../client.js";
-import { print, fail, ok, type Format } from "../output.js";
+import { print, fail, ok, formatDate, type Format } from "../output.js";
 import {
   addPaginationOptions,
+  addSortOptions,
+  collectValues,
   extractPaginated,
   paginationFooter,
   paginationParams,
+  sortParams,
   type PaginationOpts,
 } from "../pagination.js";
+
+// ── list: search, filters, sort ─────────────────────────────────────────────
+
+const CAMPAIGN_SORT_KEYS = [
+  "created",
+  "activity",
+  "last_sent",
+  "first_sent",
+  "name",
+  "sent",
+  "open",
+  "click",
+  "reply",
+  "meetings",
+] as const;
+
+const CAMPAIGN_STATUSES = ["draft", "active", "paused", "completed"];
+
+const WHEN_HELP =
+  "in: today, 7d, 30d or 90d (counting today), a day (2026-12-01) or a range (2026-12-01..2026-12-15). Days are this machine's time zone";
+
+type CampaignListOpts = PaginationOpts & {
+  search?: string;
+  status?: string;
+  list: string[];
+  icp: string[];
+  createdBy: string[];
+  sent?: string;
+  created?: string;
+  sort?: string;
+  order?: string;
+  includeArchived?: boolean;
+  archivedOnly?: boolean;
+};
+
+/** `today`, `7d`, `2026-12-01` or `2026-12-01..2026-12-15`: checked here so a typo never reaches the server. */
+function checkWhen(flag: string, value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const v = value.trim().toLowerCase();
+  const day = /^\d{4}-\d{2}-\d{2}$/;
+  const parts = v.split("..");
+  const valid =
+    ["today", "7d", "30d", "90d"].includes(v) ||
+    day.test(v) ||
+    (parts.length === 2 && parts.every((p) => day.test(p)));
+  if (!valid) {
+    fail(`Invalid ${flag} "${value}". Use today, 7d, 30d or 90d, a day (2026-12-01) or a range (2026-12-01..2026-12-15).`);
+  }
+  return v;
+}
+
+function isFiltered(opts: CampaignListOpts): boolean {
+  return Boolean(
+    opts.search?.trim() ||
+      opts.status ||
+      opts.list.length ||
+      opts.icp.length ||
+      opts.createdBy.length ||
+      opts.sent ||
+      opts.created ||
+      opts.sort ||
+      opts.order,
+  );
+}
+
+/** The query for GET /api/campaigns. Validates what it can before any request goes out. */
+function campaignListParams(opts: CampaignListOpts): Record<string, string> {
+  const status = opts.status?.trim().toLowerCase();
+  if (status && !CAMPAIGN_STATUSES.includes(status)) {
+    fail(`Invalid --status "${opts.status}". Use one of: ${CAMPAIGN_STATUSES.join(", ")}.`);
+  }
+  const sent = checkWhen("--sent", opts.sent);
+  const created = checkWhen("--created", opts.created);
+  const params: Record<string, string> = {
+    ...paginationParams(opts),
+    ...sortParams(opts, CAMPAIGN_SORT_KEYS, fail),
+    // The list is for finding a campaign; `campaigns get` has the steps.
+    include_steps: "0",
+  };
+  if (opts.search?.trim()) params.search = opts.search.trim();
+  if (status) params.status = status;
+  if (opts.list.length) params.list = opts.list.join(",");
+  if (opts.icp.length) params.icp = opts.icp.join(",");
+  if (opts.createdBy.length) params.created_by = opts.createdBy.join(",");
+  if (sent) params.sent = sent;
+  if (created) params.created = created;
+  // Days are the user's, so "today" is today where they are, not on the server.
+  if (sent || created) params.tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (opts.includeArchived) params.include_archived = "1";
+  if (opts.archivedOnly) params.archived_only = "1";
+  return params;
+}
 
 type CampaignStep = {
   subjectA: string;
@@ -154,28 +249,63 @@ function renderCampaignDetail(c: CampaignDetail): string {
 export function registerCampaigns(program: Command): void {
   const campaigns = program.command("campaigns").description("Manage campaigns");
 
-  const listCmd = campaigns.command("list").description("List all campaigns");
-  listCmd
+  const listCmd = campaigns
+    .command("list")
+    .description("List campaigns, newest first. Search, filter and sort like the Campaigns page.")
+    .option("--search <text>", "Match campaign names, step subjects and list names (and who made it, in org mode)")
+    .option("--status <status>", "draft | active | paused | completed")
+    .option(
+      "--list <id-or-name>",
+      "Recipients came from this list, by id or exact name (see `sendmaxx lists list`). Repeat or comma-separate for several (any of them)",
+      collectValues,
+      [],
+    )
+    .option(
+      "--icp <slug-or-name>",
+      "Recipients came from a list for this ICP, by slug or exact name. Repeat for several (any of them)",
+      collectValues,
+      [],
+    )
+    .option(
+      "--created-by <email>",
+      'Made by this person: an email, or "me". Repeat for several (any of them)',
+      collectValues,
+      [],
+    )
+    .option("--sent <when>", `Sent at least one email ${WHEN_HELP}`)
+    .option("--created <when>", `Created ${WHEN_HELP}`)
     .option("--include-archived", "Include archived campaigns (default: active only)")
     .option("--archived-only", "Only return archived campaigns");
+  addSortOptions(
+    listCmd,
+    CAMPAIGN_SORT_KEYS,
+    "activity = last edited; open, click and reply are rates. Default: created, newest first.",
+  );
   addPaginationOptions(listCmd);
-  listCmd.action(async (opts: PaginationOpts & { includeArchived?: boolean; archivedOnly?: boolean }) => {
+  listCmd.action(async (opts: CampaignListOpts) => {
     const fmt: Format = program.opts().pretty ? "pretty" : "json";
-    const params = paginationParams(opts);
-    if (opts.includeArchived) params.include_archived = "1";
-    if (opts.archivedOnly) params.archived_only = "1";
-    const result = await api<unknown>("GET", "/api/campaigns", undefined, params);
+    const filtered = isFiltered(opts);
+    const result = await api<unknown>("GET", "/api/campaigns", undefined, campaignListParams(opts));
     if (result.error) return fail(result.error.error);
+    const data = result.data as { query?: unknown; closeMatches?: boolean };
+    // An older server ignores these params and answers with every campaign.
+    if (filtered && data.query === undefined) {
+      return fail(
+        "This Sendmaxx server can't search or filter campaigns yet, so nothing was filtered. Run `campaigns list` without filters, or try again once the server is updated.",
+      );
+    }
     const { items, meta } = extractPaginated<Record<string, unknown>>(result.data, "campaigns");
     if (fmt === "json") {
       print(result.data, fmt);
     } else {
+      if (data.closeMatches) console.error(`No exact matches for "${opts.search}". Showing close matches.`);
       print(items, fmt, {
-        head: ["ID", "Name", "Status", "Sent", "Opened", "Replied"],
+        head: ["ID", "Name", "Status", "Last sent", "Sent", "Opened", "Replied"],
         rows: (c: Record<string, unknown>) => [
           String(c.id ?? "").slice(0, 8),
           String(c.name ?? ""),
           String(c.status ?? ""),
+          formatDate(c.lastSentAt),
           String(c.totalSent ?? 0),
           String(c.totalOpened ?? 0),
           String(c.totalReplied ?? 0),
@@ -223,17 +353,24 @@ export function registerCampaigns(program: Command): void {
   Steps schema (JSON array; sending steps REPLACES all existing steps):
     [
       {
-        "subjectA":   "Quick question",                            // required (NO merge fields in subjects)
-        "subjectB":   "30 seconds?",                               // optional A/B variant subject
-        "bodyHtml":   "<p>Hi {{first_name}}, about {{company}}...</p>",  // required
-        "bodyText":   "Hi {{first_name}}, about {{company}}...",   // optional plain-text fallback
+        "subjectA":   "Quick question about {{company|your team}}",  // required, merge fields allowed
+        "subjectB":   "30 seconds, {{first_name|there}}?",           // optional A/B variant subject
+        "bodyHtml":   "Hi {{first_name}},\\n\\nSaw {{company}} is hiring…",  // required, markdown
+        "bodyText":   "Hi {{first_name}}, saw {{company}} is hiring…",  // optional plain-text fallback
         "delayDays":  3                                             // optional, default 0
       }
     ]
 
-  Merge fields (case-insensitive, BODY ONLY — subjects are sent literally):
-    {{first_name}}  (falls back to "there"),  {{last_name}},  {{name}},
-    {{company}}     (falls back to "your company"),  {{title}}.`)
+  Merge fields (case-insensitive, in subjects and bodies):
+    {{first_name}}  (falls back to "there"),  {{last_name}},
+    {{name}}        (falls back to "there"; just the last name if there is no first name),
+    {{company}}     (falls back to "your company"),  {{title}}.
+  Set your own fallback after a pipe: {{company|your team}}. {{company|}} sends nothing
+  when it's missing. A blank value counts as missing.
+
+  Anything else in double braces, like {{role}}, is refused: launch and resume fail, and so
+  does editing the steps of a campaign that has launched. The error names the step:
+    Step 2 uses {{role}}, which isn't a variable. Use first_name, last_name, name, company or title.`)
     .option("--name <name>", "New name")
     .option("--ab-test", "Enable A/B subject testing")
     .option("--no-ab-test", "Disable A/B subject testing")
@@ -326,7 +463,7 @@ export function registerCampaigns(program: Command): void {
   campaigns
     .command("resume <id>")
     .description(
-      "Resume a paused campaign; recipients carry on where they stopped. Creator-only, like launch. Refused for archived campaigns (restore first).",
+      "Resume a paused campaign; recipients carry on where they stopped. Creator-only, like launch. Refused for archived campaigns (restore first), and while a step or approved override uses an unknown {{variable}}: fix it with `campaigns update`, then resume.",
     )
     .action(async (id: string) => {
       const result = await api<{ ok: boolean; status?: string; changed?: boolean }>("POST", `/api/campaigns/${id}/resume`);
