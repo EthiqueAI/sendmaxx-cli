@@ -18,8 +18,9 @@ By default every command emits JSON on stdout — easy to pipe through `jq`, par
 - [Commands](#commands)
   - [`auth`](#auth) — login, status, logout
   - [`contacts`](#contacts) — search, get, add, import, update, tag, archive, delete
-  - [`campaigns`](#campaigns) — create, audience, launch/pause/resume, recipients, archive
+  - [`campaigns`](#campaigns) — search and filter, create, audience, launch/pause/resume, recipients, archive
   - [`emails`](#emails) — draft, reply, override, send one-off personal emails
+  - [`sent`](#sent) — read sent emails as the recipient got them
   - [`lists`](#lists) — manual, smart, tagged, icp lists
   - [`tags`](#tags) — inspect tags across contacts
   - [`icps`](#icps) — ideal customer profiles
@@ -259,6 +260,15 @@ sendmaxx contacts get ct_abc
 
 Returns the contact plus replies, sent emails, click events, and campaign enrollments — useful for call briefs.
 
+#### `contacts timeline <id>`
+Everything that happened to a contact, oldest first: enrolments, sends, opens, clicks, replies.
+
+```bash
+sendmaxx contacts timeline ct_abc
+```
+
+Returns `{ contact, events: [{ type, timestamp, label, meta, sentEmailId? }] }`. A `sent` event carries `sentEmailId` when you may read that email: pass it to [`sent get`](#sent) for what the contact actually received.
+
 #### `contacts add`
 Add a single contact or a small batch in SendMaxx's canonical shape. Provide exactly one of `--json` or `--file`.
 
@@ -416,13 +426,32 @@ sendmaxx contacts tags ct_abc --pretty
 Manage outreach campaigns. A campaign is a sequence of steps (subject + body, optional A/B variant subject, delay days). Campaigns are created as drafts; you launch them explicitly.
 
 #### `campaigns list`
-List campaigns. Supports pagination and archive filtering.
+List campaigns, newest created first. Search, filter and sort the way the Campaigns page does; every filter combines with the others.
 
 ```bash
 sendmaxx campaigns list --pretty
-sendmaxx campaigns list --archived-only
+sendmaxx campaigns list --search "q4 founders"
+sendmaxx campaigns list --status active --sent 7d --sort reply
+sendmaxx campaigns list --list Founders --icp fintech
+sendmaxx campaigns list --created-by me --created 2026-12-01..2026-12-15
 sendmaxx campaigns list --include-archived --limit 100
 ```
+
+| Flag | Meaning |
+|---|---|
+| `--search <text>` | Matches names, step subjects and list names (and who made it, in org mode). With no exact match, close matches come back and `closeMatches` is true |
+| `--status <status>` | `draft`, `active`, `paused` or `completed` |
+| `--list <id-or-name>` | Recipients came from this list, by id or exact name. Repeat or comma-separate; any of them |
+| `--icp <slug-or-name>` | Recipients came from a list for this ICP. Repeat; any of them |
+| `--created-by <email>` | Who made it: an email or `me`. Repeat; any of them |
+| `--sent <when>` | Sent at least one email in the timeframe |
+| `--created <when>` | Created in the timeframe |
+| `--sort <key>` / `--order <dir>` | `created` (default), `activity` (last edited), `last_sent`, `first_sent`, `name`, `sent`, `open`, `click`, `reply` (rates), `meetings`. Dates and numbers default to highest first, `name` to A-Z |
+| `--include-archived` / `--archived-only` | Archived campaigns are hidden by default |
+
+`<when>` is `today`, `7d`, `30d` or `90d` (each counting today), a day (`2026-12-01`) or a range (`2026-12-01..2026-12-15`, both days included). Days are your machine's time zone: the CLI sends it along, so "today" is your today, not the server's. A list or ICP that doesn't exist is an error, never an unfiltered list.
+
+The JSON is `{ campaigns, query, closeMatches }`: each campaign has its totals, `stepCount`, `contactCount`, `firstSentAt` / `lastSentAt`, `subjects`, and the `lists` and `icps` its recipients came from. Use `campaigns get` for the steps. `query` echoes what was applied, with list names resolved to ids.
 
 #### `campaigns get <id>`
 Full details on a campaign — name, status, A/B flag, totals, all steps. `--pretty` renders a rich summary with per-step preview, A/B subjects, and a performance bar chart.
@@ -486,7 +515,7 @@ sendmaxx campaigns resume  cmp_abc
 ```
 
 #### `campaigns delete <id>`
-Hard-delete a campaign. Cascades to its steps, all enrollments, sent emails, click events, replies. **Cannot be undone.** Requires `--yes`.
+Hard-delete a campaign. Cascades to its steps, all enrollments, sent emails, click events, replies. **Cannot be undone.** Requires `--yes`. Only works on campaigns you created; anyone else gets "Only the person who created this campaign can delete it."
 
 ```bash
 sendmaxx campaigns delete cmp_abc --yes
@@ -514,7 +543,7 @@ sendmaxx campaigns pause cmp_abc
 ```
 
 #### `campaigns resume <id>`
-Move a paused campaign back to `active`; recipients carry on where they stopped, and anything that fell due during the pause goes out (within the send window and daily cap). Only the campaign's creator can resume, like launch. Refused for drafts (launch instead), finished campaigns, and archived ones (restore first). If everyone finished while it was paused, it completes instead.
+Move a paused campaign back to `active`; recipients carry on where they stopped, and anything that fell due during the pause goes out (within the send window and daily cap). Only the campaign's creator can resume, like launch. Refused for drafts (launch instead), finished campaigns, and archived ones (restore first). Like launch, it's refused (400) while a step or an approved override uses an unknown variable such as `{{role}}`: fix the text with `campaigns update`, then resume. If everyone finished while it was paused, it completes instead.
 
 ```bash
 sendmaxx campaigns resume cmp_abc
@@ -611,8 +640,7 @@ sendmaxx emails draft --contact ct_abc --subject "The auditor portal walkthrough
   --content "$(cat <<'EOF'
 Hey Sarah,
 
-You asked twice yesterday how auditors get in without a full seat — here's the
-2-minute version.
+You asked twice yesterday how auditors get in without a full seat — here's the 2-minute version.
 EOF
 )" --why "Raised auditor access twice on the 8/31 call"
 ```
@@ -621,7 +649,7 @@ EOF
 |---|---|
 | `--contact <id>` | **Required.** Contact id |
 | `--subject <s>` | **Required.** Sent literally — no merge fields |
-| `--content <md>` | Body as markdown. Prefer this with a heredoc |
+| `--content <md>` | Body as markdown, one line per paragraph: a single newline is a line break in the sent email. Prefer this with a heredoc |
 | `--content-file <path>` | Body from a file. Wins over `--content` when both are passed |
 | `--why <text>` | Why this email says what it says; shown in review |
 | `--sources <a,b>` | Sources behind the personalization |
@@ -686,6 +714,32 @@ Sending is refused if the contact is `unsubscribed` or `bounced`; the email is m
 
 `cancel` stops an email from ever sending. `archive` is the reversible cleanup verb;
 `delete --yes` is permanent.
+
+---
+
+### `sent`
+
+Emails already sent, as the recipient got them: read from the sender's Gmail, with the open pixel and click tracking taken out. Not the same as [`emails`](#emails), which drafts and sends personal emails.
+
+#### `sent get <ids...>`
+Read one or more sent emails. The ids are the `sentEmailId` of sent events in `contacts timeline`.
+
+```bash
+sendmaxx contacts timeline ct_abc        # find the sentEmailId of the send you want
+sendmaxx sent get V1StGXR8_Z5jdHi6B-myT  # one email: an object
+sendmaxx sent get V1StGXR8_Z5jdHi6B-myT Uakgb_J5m9g-0JDMbcJqL --pretty  # several, a few at a time, in order
+sendmaxx sent get V1StGXR8_Z5jdHi6B-myT --html  # include the HTML body too
+```
+
+Each email comes back as `{ id, subject, from, to, sentAt, campaign, step, text }`. When Gmail can't show one, it comes back as `{ id, unavailable, reason }` instead:
+
+| `unavailable` | Why |
+|---|---|
+| `missing` | It's no longer in the sender's Gmail |
+| `signed_out` | The sender's Gmail needs reconnecting in Sendmaxx settings |
+| `no_copy` | It was sent before Sendmaxx could open sent emails |
+
+An id that doesn't exist, or a teammate's email in user mode, comes back as `{ id, error }` and the command exits 1.
 
 ---
 
@@ -1015,15 +1069,15 @@ A campaign's `steps.json` is a JSON array. Each step:
 ```json
 [
   {
-    "subjectA": "Quick question about your outbound stack",
-    "subjectB": "30 seconds?",
-    "bodyHtml": "<p>Hey {{first_name}}, saw {{company}} is hiring SDRs — …</p>",
-    "bodyText": "Hey {{first_name}}, saw {{company}} is hiring SDRs — …",
+    "subjectA": "Quick question about {{company|your team}}",
+    "subjectB": "30 seconds, {{first_name|there}}?",
+    "bodyHtml": "Hi {{first_name}},\n\nSaw {{company}} is hiring SDRs — …",
+    "bodyText": "Hi {{first_name}}, saw {{company}} is hiring SDRs — …",
     "delayDays": 0
   },
   {
     "subjectA": "Re: Quick question",
-    "bodyHtml": "<p>Following up…</p>",
+    "bodyHtml": "Following up…",
     "delayDays": 3
   }
 ]
@@ -1033,23 +1087,31 @@ Field by field:
 
 | Field | Required | Behavior |
 |---|---|---|
-| `subjectA` | yes | Subject line. **No merge fields** — subjects are sent literally. |
-| `subjectB` | no | A/B variant subject (used only when the campaign has `abTestEnabled`). Falls back to `subjectA` if absent. |
-| `bodyHtml` | yes | Markdown allowed — rendered through `marked()` at send time. Merge fields substituted first. |
+| `subjectA` | yes | Subject line. Merge fields are filled in like they are in the body. |
+| `subjectB` | no | A/B variant subject (used only when the campaign has `abTestEnabled`). Merge fields are filled in. Falls back to `subjectA` if absent. |
+| `bodyHtml` | yes | Markdown (despite the name) — rendered through `marked()` at send time, where a single newline is a line break, so write each paragraph on one line. Merge fields substituted first. |
 | `bodyText` | no | Plain-text alternative. Same merge-field rules. |
 | `delayDays` | no, default `0` | Days to wait after the previous step. Step 0 fires immediately on launch. |
 
-**Merge fields (case-insensitive, BODY ONLY):**
+**Merge fields (case-insensitive, in subjects and bodies):**
 
-| Token | Resolves to | Fallback |
+| Token | Resolves to | If missing |
 |---|---|---|
 | `{{first_name}}` | `contact.firstName` | `there` |
 | `{{last_name}}` | `contact.lastName` | empty |
-| `{{name}}` | first + last | first only |
+| `{{name}}` | first + last | the last name alone if there's no first name; `there` if there's neither |
 | `{{company}}` | `contact.company` | `your company` |
 | `{{title}}` | `contact.title` | empty |
 
-If you put a merge field in a subject, it'll be sent as-is (e.g. `Hi {{first_name}}` in the inbox). Don't do that.
+Write your own fallback after a pipe: `{{company|your team}}` sends `your team` when the contact has no company, and `{{company|}}` sends nothing. A fallback is worth setting in a subject, where the defaults can read badly (`there, quick question`). A blank value (empty or only spaces) counts as missing, so you never get `Hi ,`. Line breaks and runs of spaces inside a contact's value collapse to one space.
+
+**Unknown variables are refused.** Anything in double braces that isn't one of the five, like `{{role}}`, would go out exactly as typed, so launch fails instead with the step and the token:
+
+```
+Step 2 uses {{role}}, which isn't a variable. Use first_name, last_name, name, company or title.
+```
+
+The same check runs when you re-launch a running campaign, when you resume a paused one, when you edit the steps of a campaign that has already launched, and when you create or approve a per-recipient override. A draft campaign may hold unknown tokens while you work on it.
 
 **Other send-time behaviors handled automatically:**
 - Tracking pixel injected into HTML body (counts after 5s to filter scanner pre-fetch).
@@ -1151,8 +1213,7 @@ sendmaxx contacts bulk-delete --file ids.txt --yes
 sendmaxx icps create --name "Vertical SaaS founders" --slug vertical-saas --content "$(cat <<'EOF'
 # Vertical SaaS founders
 
-Companies building software for a single industry vertical, with $1M–$20M ARR,
-20–200 employees, hiring SDRs in the past 90 days.
+Companies building software for a single industry vertical, with $1M–$20M ARR, 20–200 employees, hiring SDRs in the past 90 days.
 EOF
 )"
 
