@@ -24,6 +24,7 @@ import { registerAlerts } from "./commands/alerts.js";
 import { registerTags } from "./commands/tags.js";
 import { registerIcps } from "./commands/icps.js";
 import { registerEmails } from "./commands/emails.js";
+import { registerSent } from "./commands/sent.js";
 import { registerCalls } from "./commands/calls.js";
 
 const program = new Command();
@@ -46,6 +47,7 @@ registerAuth(program);
 registerContacts(program);
 registerCampaigns(program);
 registerEmails(program);
+registerSent(program);
 registerLists(program);
 registerTags(program);
 registerIcps(program);
