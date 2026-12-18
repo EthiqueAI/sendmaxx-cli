@@ -2,6 +2,18 @@ import type { Command } from "commander";
 import { readFileSync } from "fs";
 import chalk from "chalk";
 import { api } from "../client.js";
+import {
+  chunk,
+  exitCodeFor,
+  hasPeopleOptions,
+  MAX_PEOPLE,
+  mergeResponses,
+  peopleFromOptions,
+  summaryLine,
+  type AddPeopleResponse,
+  type PeopleOptions,
+  type PersonResult,
+} from "./audience-people.js";
 import { print, fail, ok, formatDate, type Format } from "../output.js";
 import {
   addPaginationOptions,
@@ -244,6 +256,42 @@ function renderCampaignDetail(c: CampaignDetail): string {
   lines.push("");
 
   return lines.join("\n");
+}
+
+async function addPeopleByEmail(id: string, opts: PeopleOptions, fmt: Format): Promise<void> {
+  let people: Record<string, unknown>[];
+  try {
+    people = peopleFromOptions(opts);
+  } catch (err) {
+    return fail((err as Error).message);
+  }
+  const responses: AddPeopleResponse[] = [];
+  for (const batch of chunk(people, MAX_PEOPLE)) {
+    const result = await api<AddPeopleResponse>("POST", `/api/campaigns/${id}/audience/people`, {
+      people: batch,
+      preview: !!opts.dryRun,
+    });
+    if (result.error) return fail(result.error.error);
+    responses.push(result.data);
+  }
+  const merged = mergeResponses(responses);
+  if (fmt === "json") {
+    print(merged, fmt);
+  } else {
+    print(merged.results, fmt, {
+      head: ["Email", "Name", "Status", "Situation", "Message"],
+      rows: (r: PersonResult) => [
+        r.email,
+        r.contact ? `${r.contact.firstName ?? ""} ${r.contact.lastName ?? ""}`.trim() : "",
+        r.status,
+        r.situation,
+        r.message,
+      ],
+    });
+  }
+  ok(summaryLine(merged));
+  // exitCode, not exit(): exit() drops stdout still queued for a slow pipe.
+  process.exitCode = exitCodeFor(merged.summary);
 }
 
 export function registerCampaigns(program: Command): void {
@@ -513,11 +561,27 @@ export function registerCampaigns(program: Command): void {
 
   audience
     .command("add <id>")
-    .description("Add contacts to a campaign's audience. Provide --contacts OR --list (or both).")
+    .description(
+      "Add contacts to a campaign's audience: existing ones by --contacts and/or --list, or people by email (--email, --json or --file), creating, using, updating or restoring the contact. People by email that need a decision are left untouched and listed with their choices (exit code 2); answer with --resolution, or a resolution on each person in the file.",
+    )
     .option("--contacts <ids>", "Comma-separated contact IDs")
     .option("--list <listId>", "List ID — snapshots current members (smart/tagged/icp lists are resolved now)")
-    .action(async (id: string, opts: { contacts?: string; list?: string }) => {
-      if (!opts.contacts && !opts.list) return fail("Provide --contacts and/or --list.");
+    .option("--email <email>", "Add one person by email")
+    .option("--first-name <name>", "First name, with --email")
+    .option("--last-name <name>", "Last name, with --email")
+    .option("--company <company>", "Company, with --email")
+    .option("--title <title>", "Job title, with --email")
+    .option("--json <json>", "A person or an array of people as JSON: { email, firstName, ..., resolution? }")
+    .option("--file <path>", "JSON file with a person or an array of people")
+    .option("--resolution <choice>", "Answer for the --email person: use_existing | update | restore | restore_and_update")
+    .option("--dry-run", "Show what would happen to each person without changing anything")
+    .action(async (id: string, opts: { contacts?: string; list?: string } & PeopleOptions) => {
+      if (hasPeopleOptions(opts)) {
+        if (opts.contacts || opts.list)
+          return fail("Add people by email in a separate call from --contacts or --list.");
+        return addPeopleByEmail(id, opts, program.opts().pretty ? "pretty" : "json");
+      }
+      if (!opts.contacts && !opts.list) return fail("Provide --contacts and/or --list, or --email, --json or --file.");
       const body: Record<string, unknown> = {};
       if (opts.contacts) body.contactIds = splitCsv(opts.contacts);
       if (opts.list) body.listId = opts.list;

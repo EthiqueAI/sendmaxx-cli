@@ -567,7 +567,35 @@ sendmaxx campaigns audience add cmp_abc --list lst_xyz
 sendmaxx campaigns audience add cmp_abc --contacts ct_3 --list lst_abc
 ```
 
-Duplicates (same contact + same campaign) are silently no-op'd. Returns `{ added: <n> }`.
+Duplicates (same contact + same campaign) are silently no-op'd, except that `--contacts` reopens a `stopped` place (see below); `--list` never does. Returns `{ added: <n> }`.
+
+**Adding people by email.** For someone who may not be in SendMaxx yet, pass an email instead of contact IDs. The contact is created, or the existing one is used, updated or restored, and enrolled in one step. Use a separate call from `--contacts` / `--list`.
+
+```bash
+sendmaxx campaigns audience add cmp_abc --email jane@northwind.io --first-name Jane --company Northwind
+sendmaxx campaigns audience add cmp_abc --file people.json        # [{ "email": ..., "firstName": ..., "resolution"?: ... }, ...]
+sendmaxx campaigns audience add cmp_abc --email jane@northwind.io --dry-run       # what would happen, changes nothing
+sendmaxx campaigns audience add cmp_abc --email jane@northwind.io --resolution update
+```
+
+Each person accepts the same fields as `contacts add` (including Claude's score and enrichment fields). The server never decides for you: each person comes back with a `situation` (what it found) and a `status` (what happened). Anyone who needs a decision is left untouched and listed with `choices`; send the same person again with a `resolution`.
+
+| Situation | Status | Choices |
+|---|---|---|
+| `new` | `added` (contact created) | — |
+| `existing` (nothing sent differs) | `added` | — |
+| `exists_with_differences` | `needs_decision`, with `differences` | `use_existing`, `update` |
+| `archived` | `needs_decision`, with `otherCampaigns` and `heldEmails` | `restore`, and `restore_and_update` when details differ |
+| `teammate_contact` (private contacts mode) | `needs_decision` | `use_existing` |
+| `teammate_archived`, `unsubscribed`, `bounced`, `already_in_campaign`, `invalid_email`, `invalid_fields`, `duplicate_email` | `skipped` | — |
+
+- `update` changes only the fields you sent that differ; it never clears a stored value.
+- `restore` brings an archived contact back for **this campaign only**: their pending and in-progress places in other campaigns become `stopped`, and their approved personal emails go back to drafts to be approved again. (`contacts restore` still resumes everything.)
+- A `stopped` place reopens if that contact is added to that campaign again by name (`--email` or `--contacts`, not `--list`), and carries on from the step it reached at the next launch.
+- `--dry-run` returns the same results with `ready` in place of `added`, and writes nothing.
+- Exit code **2** when at least one person needs a decision; 0 otherwise; 1 on errors. Files over 500 people are sent in several requests and the results merged.
+
+JSON shape: `{ preview, results: [{ email, status, situation, message, choices?, contact?, differences?, otherCampaigns?, heldEmails?, campaignContactId?, did? }], summary: { added, ready, needsDecision, skipped } }`.
 
 #### `campaigns audience remove <id>`
 Remove enrollments. Provide `--cc-ids` (campaignContact IDs from `audience show`) and/or `--list` (removes everything sourced from that list).
